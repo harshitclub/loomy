@@ -61,9 +61,16 @@ export default function ResumeAnalyzerPage() {
         body: formData,
       });
 
-      const data = await res.json();
+      const raw = await res.text();
+      let data;
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        throw new Error(`Server returned HTTP ${res.status}. Please try again.`);
+      }
+
       if (!res.ok) {
-        throw new Error(data.error || "Analysis failed.");
+        throw new Error(data.error || `Analysis failed (HTTP ${res.status}).`);
       }
 
       if (data.extractedText) {

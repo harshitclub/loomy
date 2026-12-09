@@ -1,15 +1,83 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  DEFAULT_GEMINI_MODEL,
+  extractJsonFromText,
+  getGeminiClient,
+  hasGeminiKey,
+} from "@/lib/gemini";
 import { CodingLanguage } from "@/types/loomy";
 
-const PISTON_RUNTIMES: Record<
-  CodingLanguage,
-  { language: string; version: string; filename: string }
-> = {
-  javascript: { language: "javascript", version: "18.15.0", filename: "main.js" },
-  python: { language: "python", version: "3.10.0", filename: "main.py" },
-  java: { language: "java", version: "15.0.2", filename: "Main.java" },
-  cpp: { language: "c++", version: "10.2.0", filename: "main.cpp" },
+const WANDBOX_COMPILERS: Record<CodingLanguage, string> = {
+  javascript: "nodejs-20.17.0",
+  python: "cpython-3.12.7",
+  java: "openjdk-jdk-22+36",
+  cpp: "gcc-head",
 };
+
+async function runWithWandbox(language: CodingLanguage, code: string) {
+  const compiler = WANDBOX_COMPILERS[language];
+  const response = await fetch("https://wandbox.org/api/compile.json", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      compiler,
+      code,
+      "compiler-option-raw": language === "cpp" ? "-std=c++17" : "",
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Wandbox returned ${response.status}`);
+  }
+
+  const data = await response.json();
+  const exitCode = Number(data.status ?? 0);
+  const stdout = String(data.program_output || "");
+  const stderr = String(
+    data.compiler_error || data.program_error || ""
+  );
+
+  return { stdout, stderr, exitCode };
+}
+
+async function simulateWithGemini(language: CodingLanguage, code: string) {
+  const ai = getGeminiClient();
+  const interaction = await ai.interactions.create({
+    model: DEFAULT_GEMINI_MODEL,
+    input: `Act as a ${language} compiler and runtime. Trace this code and return ONLY valid JSON:
+{ "stdout": string, "stderr": string, "exitCode": number }
+Do not explain—output the exact stdout the program prints.
+
+CODE:
+\`\`\`${language}
+${code.slice(0, 5000)}
+\`\`\``,
+    response_format: {
+      type: "text",
+      mime_type: "application/json",
+      schema: {
+        type: "object",
+        properties: {
+          stdout: { type: "string" },
+          stderr: { type: "string" },
+          exitCode: { type: "number" },
+        },
+        required: ["stdout", "stderr", "exitCode"],
+      },
+    },
+  });
+
+  const parsed = extractJsonFromText(interaction.output_text || "") as {
+    stdout?: string;
+    stderr?: string;
+    exitCode?: number;
+  };
+  return {
+    stdout: String(parsed.stdout || ""),
+    stderr: String(parsed.stderr || ""),
+    exitCode: typeof parsed.exitCode === "number" ? parsed.exitCode : 0,
+  };
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -17,39 +85,31 @@ export async function POST(req: NextRequest) {
     const language = body.language as CodingLanguage;
     const code = String(body.code || "");
 
-    if (!PISTON_RUNTIMES[language]) {
+    if (!WANDBOX_COMPILERS[language]) {
       return NextResponse.json({ error: "Unsupported language." }, { status: 400 });
     }
     if (!code.trim()) {
       return NextResponse.json({ error: "Code cannot be empty." }, { status: 400 });
     }
 
-    const runtime = PISTON_RUNTIMES[language];
     const start = Date.now();
 
-    const response = await fetch("https://emkc.org/api/v2/piston/execute", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        language: runtime.language,
-        version: runtime.version,
-        files: [{ name: runtime.filename, content: code }],
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Code runner returned ${response.status}`);
+    try {
+      const result = await runWithWandbox(language, code);
+      return NextResponse.json({
+        ...result,
+        executionTimeMs: Date.now() - start,
+      });
+    } catch (wandboxErr) {
+      if (hasGeminiKey()) {
+        const sim = await simulateWithGemini(language, code);
+        return NextResponse.json({
+          ...sim,
+          executionTimeMs: Date.now() - start,
+        });
+      }
+      throw wandboxErr;
     }
-
-    const data = await response.json();
-    const run = data.run || {};
-
-    return NextResponse.json({
-      stdout: run.stdout || "",
-      stderr: run.stderr || data.compile?.stderr || "",
-      exitCode: typeof run.code === "number" ? run.code : null,
-      executionTimeMs: Date.now() - start,
-    });
   } catch (error) {
     console.error("run-code error:", error);
     return NextResponse.json(

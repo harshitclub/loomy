@@ -34,6 +34,39 @@ function normalizeOutput(val: string): string {
   return val.replace(/\s+/g, "").toLowerCase();
 }
 
+function executeJavaScriptLocally(code: string): CodeRunResult {
+  const start = performance.now();
+  const logs: string[] = [];
+  const errs: string[] = [];
+  const mockConsole = {
+    log: (...args: unknown[]) =>
+      logs.push(
+        args
+          .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+          .join(" ")
+      ),
+    error: (...args: unknown[]) => errs.push(args.map(String).join(" ")),
+    warn: (...args: unknown[]) => logs.push(args.map(String).join(" ")),
+  };
+  try {
+    const fn = new Function("console", code);
+    fn(mockConsole);
+    return {
+      stdout: logs.join("\n"),
+      stderr: errs.join("\n"),
+      exitCode: errs.length > 0 ? 1 : 0,
+      executionTimeMs: Math.max(1, Math.round(performance.now() - start)),
+    };
+  } catch (err) {
+    return {
+      stdout: logs.join("\n"),
+      stderr: err instanceof Error ? err.message : String(err),
+      exitCode: 1,
+      executionTimeMs: Math.max(1, Math.round(performance.now() - start)),
+    };
+  }
+}
+
 export default function CodingHelperPage() {
   const { state, markProblemPracticed, incrementCodingHelp } = useDemoStore();
   const [selectedProblemId, setSelectedProblemId] = useState(CODING_PROBLEMS[0].id);
@@ -78,6 +111,17 @@ export default function CodingHelperPage() {
     setRunning(true);
     setRunError(null);
     setRunResult(null);
+
+    if (language === "javascript") {
+      const result = executeJavaScriptLocally(code);
+      setRunResult(result);
+      if (result.exitCode === 0) {
+        markProblemPracticed(problem.id);
+      }
+      setRunning(false);
+      return;
+    }
+
     try {
       const res = await fetch("/api/run-code", {
         method: "POST",

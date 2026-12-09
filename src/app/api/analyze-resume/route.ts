@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { PDFParse } from "pdf-parse";
 import { z } from "zod";
 import {
   DEFAULT_GEMINI_MODEL,
@@ -170,49 +169,41 @@ export async function POST(req: NextRequest) {
   try {
     const formData = await req.formData();
     const file = formData.get("file");
-    let resumeText = String(formData.get("resumeText") || "").trim();
+    const resumeText = String(formData.get("resumeText") || "").trim();
     const jobDescription = String(formData.get("jobDescription") || "").trim();
 
-    if (file && file instanceof File && file.size > 0) {
-      if (file.size > 5 * 1024 * 1024) {
-        return NextResponse.json(
-          { error: "PDF file must be under 5 MB." },
-          { status: 400 }
-        );
-      }
-      const arrayBuffer = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      const parser = new PDFParse({ data: buffer });
-      try {
-        const result = await parser.getText();
-        resumeText = result.text.trim();
-      } finally {
-        await parser.destroy();
-      }
+    const hasPdf = file && file instanceof File && file.size > 0;
+    if (hasPdf && file instanceof File && file.size > 5 * 1024 * 1024) {
+      return NextResponse.json(
+        { error: "PDF file must be under 5 MB." },
+        { status: 400 }
+      );
     }
 
-    if (!resumeText || resumeText.length < 40) {
+    if (!hasPdf && (!resumeText || resumeText.length < 40)) {
       return NextResponse.json(
         {
           error:
-            "Please upload a readable PDF or paste at least 40 characters of resume text.",
+            "Please upload a PDF resume or paste at least 40 characters of resume text.",
         },
         { status: 400 }
       );
     }
 
     if (!hasGeminiKey()) {
-      const fallback = buildDemoFallbackAnalysis(resumeText, jobDescription);
+      const fallback = buildDemoFallbackAnalysis(
+        resumeText || "React TypeScript Next.js Node.js SQL Git",
+        jobDescription
+      );
       return NextResponse.json({
         analysis: fallback,
-        extractedText: resumeText,
+        extractedText: resumeText || undefined,
         mode: "demo-fallback",
       });
     }
 
-    const ai = getGeminiClient();
-    const prompt = `You are an expert technical recruiter and ATS resume coach.
-Analyze the following student resume against the target job description (if provided).
+    const baseInstructions = `You are an expert technical recruiter and ATS resume coach.
+Analyze the student's resume against the target job description.
 Return ONLY valid JSON matching the schema:
 - atsScore: number from 0 to 100
 - sectionScores: { impact, skillsMatch, clarity, formatting } (0 to 100 each)
@@ -223,25 +214,46 @@ Return ONLY valid JSON matching the schema:
 - formattingTips: 3 concise actionable tips
 - tailoredInterviewQuestions: 3 specific technical/behavioral interview questions referencing projects or skills in this resume
 
-RESUME:
-"""
-${resumeText.slice(0, 12000)}
-"""
-
 TARGET JOB DESCRIPTION:
 """
 ${(jobDescription || "Software Engineer Intern (Full-Stack)").slice(0, 6000)}
 """`;
 
-    const interaction = await ai.interactions.create({
-      model: DEFAULT_GEMINI_MODEL,
-      input: prompt,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: RESUME_JSON_SCHEMA,
-      },
-    });
+    let interaction;
+    if (hasPdf && file instanceof File) {
+      const buffer = Buffer.from(await file.arrayBuffer());
+      const ai = getGeminiClient("v1beta");
+      interaction = await ai.interactions.create({
+        model: DEFAULT_GEMINI_MODEL,
+        input: [
+          {
+            type: "text",
+            text: `${baseInstructions}\n\nAnalyze the attached PDF resume document.`,
+          },
+          {
+            type: "document",
+            data: buffer.toString("base64"),
+            mime_type: "application/pdf",
+          },
+        ],
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: RESUME_JSON_SCHEMA,
+        },
+      });
+    } else {
+      const ai = getGeminiClient();
+      interaction = await ai.interactions.create({
+        model: DEFAULT_GEMINI_MODEL,
+        input: `${baseInstructions}\n\nRESUME:\n"""\n${resumeText.slice(0, 12000)}\n"""`,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: RESUME_JSON_SCHEMA,
+        },
+      });
+    }
 
     const rawText = interaction.output_text || "";
     const parsed = ResumeAnalysisSchema.parse(extractJsonFromText(rawText));
@@ -253,7 +265,7 @@ ${(jobDescription || "Software Engineer Intern (Full-Stack)").slice(0, 6000)}
 
     return NextResponse.json({
       analysis,
-      extractedText: resumeText,
+      extractedText: hasPdf ? undefined : resumeText,
       mode: "live-ai",
     });
   } catch (error) {
